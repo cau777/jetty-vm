@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,28 +56,41 @@ func MigrateRequests(conn *sql.DB) error {
 }
 
 func migrateDir(conn *sql.DB, dir string) error {
-	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
 		return err
 	}
 	entries, err := fs.ReadDir(migrationsFS, dir)
 	if err != nil {
 		return err
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	type migration struct {
+		filename string
+		version  int
+	}
+	var migrations []migration
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
 			continue
 		}
-		version := strings.TrimSuffix(entry.Name(), ".sql")
+		// The Python runner records the numeric prefix in the migration ledger.
+		prefix, _, _ := strings.Cut(entry.Name(), "_")
+		version, err := strconv.Atoi(prefix)
+		if err != nil {
+			return fmt.Errorf("migration %s: invalid version: %w", entry.Name(), err)
+		}
+		migrations = append(migrations, migration{filename: entry.Name(), version: version})
+	}
+	sort.SliceStable(migrations, func(i, j int) bool { return migrations[i].version < migrations[j].version })
+	for _, migration := range migrations {
 		var exists int
-		err := conn.QueryRow(`SELECT 1 FROM schema_migrations WHERE version = ?`, version).Scan(&exists)
+		err := conn.QueryRow(`SELECT 1 FROM schema_migrations WHERE version = ?`, migration.version).Scan(&exists)
 		if err == nil {
 			continue
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		raw, err := fs.ReadFile(migrationsFS, dir+"/"+entry.Name())
+		raw, err := fs.ReadFile(migrationsFS, dir+"/"+migration.filename)
 		if err != nil {
 			return err
 		}
@@ -86,9 +100,9 @@ func migrateDir(conn *sql.DB, dir string) error {
 		}
 		if _, err := tx.Exec(string(raw)); err != nil {
 			tx.Rollback()
-			return fmt.Errorf("migration %s: %w", entry.Name(), err)
+			return fmt.Errorf("migration %s: %w", migration.filename, err)
 		}
-		if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, version, NowISO()); err != nil {
+		if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, migration.version, NowISO()); err != nil {
 			tx.Rollback()
 			return err
 		}
