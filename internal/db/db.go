@@ -118,14 +118,16 @@ func migrateDir(conn *sql.DB, dir string) error {
 type VMRow struct {
 	Name      string
 	IPAddress string
-	CreatedAt string
-	UpdatedAt string
+	// SSHHostKey is the VM's "<type> <base64>" SSH host key read over LXD exec, or "" when not yet known.
+	SSHHostKey string
+	CreatedAt  string
+	UpdatedAt  string
 }
 
 func GetVM(conn *sql.DB, name string) (*VMRow, error) {
 	var r VMRow
-	err := conn.QueryRow(`SELECT name, ip_address, created_at, updated_at FROM vms WHERE name = ?`, name).
-		Scan(&r.Name, &r.IPAddress, &r.CreatedAt, &r.UpdatedAt)
+	err := conn.QueryRow(`SELECT name, ip_address, ssh_host_key, created_at, updated_at FROM vms WHERE name = ?`, name).
+		Scan(&r.Name, &r.IPAddress, &r.SSHHostKey, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -133,7 +135,7 @@ func GetVM(conn *sql.DB, name string) (*VMRow, error) {
 }
 
 func ListVMs(conn *sql.DB) ([]VMRow, error) {
-	rows, err := conn.Query(`SELECT name, ip_address, created_at, updated_at FROM vms ORDER BY name`)
+	rows, err := conn.Query(`SELECT name, ip_address, ssh_host_key, created_at, updated_at FROM vms ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +143,7 @@ func ListVMs(conn *sql.DB) ([]VMRow, error) {
 	var out []VMRow
 	for rows.Next() {
 		var r VMRow
-		if err := rows.Scan(&r.Name, &r.IPAddress, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		if err := rows.Scan(&r.Name, &r.IPAddress, &r.SSHHostKey, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -204,7 +206,8 @@ func PutVM(conn *sql.DB, name, ipAddress string) (*VMRow, bool, error) {
 		row, err := GetVM(conn, name)
 		return row, true, err
 	}
-	_, err = conn.Exec(`UPDATE vms SET ip_address = ?, updated_at = ? WHERE name = ?`, ipAddress, now, name)
+	// Re-registration may point the name at a different guest, so forget its pinned host key.
+	_, err = conn.Exec(`UPDATE vms SET ip_address = ?, ssh_host_key = '', updated_at = ? WHERE name = ?`, ipAddress, now, name)
 	if err != nil {
 		return nil, false, err
 	}
@@ -219,6 +222,36 @@ func DeleteVM(conn *sql.DB, name string) (bool, error) {
 	}
 	n, _ := res.RowsAffected()
 	return n > 0, nil
+}
+
+// SetVMHostKey records a VM's SSH host key. It reports false when the VM is not registered.
+func SetVMHostKey(conn *sql.DB, name, hostKey string) (bool, error) {
+	res, err := conn.Exec(`UPDATE vms SET ssh_host_key = ?, updated_at = ? WHERE name = ?`, hostKey, NowISO(), name)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// GetGatewayHostKey returns the gateway's recorded SSH host key, or "" when none is recorded.
+func GetGatewayHostKey(conn *sql.DB) (string, error) {
+	var key string
+	err := conn.QueryRow(`SELECT host_key FROM gateway_ssh_host_key WHERE id = 1`).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return key, err
+}
+
+// SetGatewayHostKey records the gateway's SSH host key.
+func SetGatewayHostKey(conn *sql.DB, hostKey string) error {
+	_, err := conn.Exec(
+		`INSERT INTO gateway_ssh_host_key (id, host_key, updated_at) VALUES (1, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET host_key = excluded.host_key, updated_at = excluded.updated_at`,
+		hostKey, NowISO(),
+	)
+	return err
 }
 
 // --- Credentials ---

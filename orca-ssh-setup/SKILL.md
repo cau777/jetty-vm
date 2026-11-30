@@ -394,41 +394,39 @@ want to use and add a user-owned `Host <vm-name>` block with that
 `IdentityFile` before `Include jetty_config` in `~/.ssh/config`; keep the
 generated fragment intact.
 
-Each VM entry carries `HostKeyAlias <vm-name>`, so its host key is stored
-under the VM's name. Accept it on first use, then verify:
+Jetty also pins host keys, so there is nothing to accept on first use. It reads
+the gateway's and each VM's SSH host key over LXD (its trusted management path,
+not the network) during gateway setup and `vm create`. It writes them to
+`~/.ssh/jetty_known_hosts` under both the name and the address: `jetty-gw` /
+`10.201.0.2`, and `<vm-name>` / the VM's own IP. `jetty_config` points
+`UserKnownHostsFile` at that file for exactly those hosts, after the user's own
+`~/.ssh/known_hosts`. That covers the `HostKeyAlias <vm-name>` entries and
+Orca's connection to the VM's IP through the gateway as a jump host (step 7). VM
+delete drops the VM's key; re-creating a VM under the same name or address pins
+the new key. Never edit `jetty_known_hosts`, add its keys to
+`~/.ssh/known_hosts` by hand, or use `StrictHostKeyChecking=no`/`accept-new`
+for Jetty hosts.
+
+Verify both the alias and Orca's noninteractive jump-host path:
 
 ```bash
-ssh -o StrictHostKeyChecking=accept-new <vm-name> echo ok
+VM_IP=$("$JETTY" vm ip <vm-name>)
+ssh -o BatchMode=yes <vm-name> echo ok
+ssh -o BatchMode=yes -J ubuntu@10.201.0.2 "ubuntu@$VM_IP" echo ok
 ```
-
-If a VM with the same name was deleted and recreated, remove the old key
-first (`ssh-keygen -R <vm-name>`); a "host key verification failed" error
-after a re-launch means exactly that.
 
 Both the VM's address and the gateway's are fixed, so these entries survive
 reboots.
 
-Orca does not read these entries (step 7). It connects to the VM's own address
-(`"$JETTY" vm ip <vm-name>`) through the gateway as a jump host, using the system
-`ssh` with no terminal, so the VM's host key must also be trusted **under that
-IP**; the alias above doesn't count, and Orca fails with "Host key
-verification failed" (plus a harmless `ssh_askpass` error). Read the VM's host key through Jetty's trusted management path, then add
-that key under the IP. Trust the gateway's key on its first SSH connection,
-and verify the noninteractive jump-host connection:
+If either fails with "Host key verification failed", check that
+`~/.ssh/jetty_known_hosts` lists the host under the name or IP that failed.
+If it doesn't (a VM created by an older Jetty that was stopped when `jettyd`
+last started), start the VM and restart `jettyd`: on startup it reads the
+keys still missing from running guests. If the entry is there, ask the user
+before changing anything: their `~/.ssh/config` may set its own
+`UserKnownHostsFile` for that host ahead of `Include jetty_config`.
 
-```bash
-VM_IP=$("$JETTY" vm ip <vm-name>)
-VM_HOST_KEY=$("$JETTY" vm exec <vm-name> -- cat /etc/ssh/ssh_host_ed25519_key.pub)
-printf '%s %s\n' "$VM_IP" "$VM_HOST_KEY" >> "$HOME/.ssh/known_hosts"
-ssh -o StrictHostKeyChecking=accept-new jetty-gw echo ok
-ssh -o BatchMode=yes -J jetty-gw "ubuntu@$VM_IP" echo ok
-```
-
-If a VM with the same name was deleted and recreated, its address may be
-reused with a new key; `ssh-keygen -R <vm-ip>` first.
-
-Do not proceed to step 6 until `ssh <vm-name> echo ok` and the jump-host
-command above both succeed.
+Do not proceed to step 6 until both commands above succeed.
 
 ## 6. Register the VM with orca-proxy and wire the harness(es), git, and gh
 
@@ -845,12 +843,12 @@ Check these before changing anything. Set `JETTY="${JETTY_CLI:-$HOME/.local/bin/
 | A harness gets `401` once, then works | A host-side refresh revoked the cached token (see 3c); `jettyd` refetched it. Nothing to do. |
 | A harness keeps getting `401` | The host login itself is broken. Check `"$JETTY" credential get <name>`; if `error`, the user logs in again on the host. |
 | The proxy is waiting for its network | Run `"$JETTY" gateway setup`, then wait for `"$JETTY" status` to report `state: running`. |
-| `ssh <vm-name>` says "host key verification failed" | The VM was re-launched under the same name. `ssh-keygen -R <vm-name>`, then accept the new key. |
+| `ssh <vm-name>` says "host key verification failed" | Jetty has no pinned key for it. See the host-key check at the end of step 5. |
 | `ssh <vm-name>` times out | `"$JETTY" status`; the gateway must be running with `jetty-gateway.service` active. `"$JETTY" gateway setup` reapplies its config. |
 | The VM has no web access at all | Fail-closed by design when `jettyd`, `jetty-gw-agent`, or the gateway is down. Check `"$JETTY" status`. |
 | The VM can't reach a LAN, VPN or host address | By design: Jetty VMs can't reach private addresses, IPv6 or other Jetty VMs. |
 | Orca says "That SSH host is already in Orca" | It keys hosts on address, and every VM shares the gateway's `10.201.0.2`. Add the VM by its own address with the gateway as Jump Host (step 7). |
-| Orca says "System SSH probe failed ... Host key verification failed" | The VM's key isn't trusted under its IP. Add it with `ssh-keyscan` as in step 5. |
+| Orca says "System SSH probe failed ... Host key verification failed" | The VM's key isn't pinned under its IP. See the host-key check at the end of step 5; don't use `ssh-keyscan`. |
 | `gh api user` returns 401 | Expected: no Rule covers `/user`. |
 | A request from the VM is refused with no rule match | Its source isn't registered. `"$JETTY" vm list` should list the VM with the address `"$JETTY" vm ip <vm-name>` prints. |
 

@@ -122,6 +122,11 @@ func RunDaemon(ctx context.Context, srv *Server, port int) error {
 
 	_ = srv.Ports().StartPersistent()
 	_ = srv.ReversePorts().StartPersistent()
+	go func() {
+		if err := srv.lxd.ResyncSSHConfig(ctx); err != nil {
+			log.Printf("ssh config resync: %v", err)
+		}
+	}()
 	srv.SetDaemonState("running")
 	log.Printf("jettyd listening on %s", loopAddr)
 
