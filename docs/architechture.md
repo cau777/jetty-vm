@@ -106,7 +106,8 @@ It is the only process that writes state. It owns:
 - Jobs. Long operations become server-streaming RPCs that send step events,
   so clients stop polling `/jobs/{id}`.
 - Port and reverse forwards (the `ssh -N -L/-R` supervisor).
-- `~/.ssh/jetty_config` generation.
+- `~/.ssh/jetty_config` and `~/.ssh/jetty_known_hosts` generation. Host keys
+  are read from guests over LXD exec, not trusted on first use.
 
 It runs as a systemd user service, as `jetty-daemon.service` does now, and
 listens on `127.0.0.1:7700` and `10.201.0.1:7700`. The second address exists

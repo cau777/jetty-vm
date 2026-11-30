@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,28 +56,41 @@ func MigrateRequests(conn *sql.DB) error {
 }
 
 func migrateDir(conn *sql.DB, dir string) error {
-	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
 		return err
 	}
 	entries, err := fs.ReadDir(migrationsFS, dir)
 	if err != nil {
 		return err
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	type migration struct {
+		filename string
+		version  int
+	}
+	var migrations []migration
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
 			continue
 		}
-		version := strings.TrimSuffix(entry.Name(), ".sql")
+		// The Python runner records the numeric prefix in the migration ledger.
+		prefix, _, _ := strings.Cut(entry.Name(), "_")
+		version, err := strconv.Atoi(prefix)
+		if err != nil {
+			return fmt.Errorf("migration %s: invalid version: %w", entry.Name(), err)
+		}
+		migrations = append(migrations, migration{filename: entry.Name(), version: version})
+	}
+	sort.SliceStable(migrations, func(i, j int) bool { return migrations[i].version < migrations[j].version })
+	for _, migration := range migrations {
 		var exists int
-		err := conn.QueryRow(`SELECT 1 FROM schema_migrations WHERE version = ?`, version).Scan(&exists)
+		err := conn.QueryRow(`SELECT 1 FROM schema_migrations WHERE version = ?`, migration.version).Scan(&exists)
 		if err == nil {
 			continue
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		raw, err := fs.ReadFile(migrationsFS, dir+"/"+entry.Name())
+		raw, err := fs.ReadFile(migrationsFS, dir+"/"+migration.filename)
 		if err != nil {
 			return err
 		}
@@ -86,9 +100,9 @@ func migrateDir(conn *sql.DB, dir string) error {
 		}
 		if _, err := tx.Exec(string(raw)); err != nil {
 			tx.Rollback()
-			return fmt.Errorf("migration %s: %w", entry.Name(), err)
+			return fmt.Errorf("migration %s: %w", migration.filename, err)
 		}
-		if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, version, NowISO()); err != nil {
+		if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, migration.version, NowISO()); err != nil {
 			tx.Rollback()
 			return err
 		}
@@ -104,14 +118,16 @@ func migrateDir(conn *sql.DB, dir string) error {
 type VMRow struct {
 	Name      string
 	IPAddress string
-	CreatedAt string
-	UpdatedAt string
+	// SSHHostKey is the VM's "<type> <base64>" SSH host key read over LXD exec, or "" when not yet known.
+	SSHHostKey string
+	CreatedAt  string
+	UpdatedAt  string
 }
 
 func GetVM(conn *sql.DB, name string) (*VMRow, error) {
 	var r VMRow
-	err := conn.QueryRow(`SELECT name, ip_address, created_at, updated_at FROM vms WHERE name = ?`, name).
-		Scan(&r.Name, &r.IPAddress, &r.CreatedAt, &r.UpdatedAt)
+	err := conn.QueryRow(`SELECT name, ip_address, ssh_host_key, created_at, updated_at FROM vms WHERE name = ?`, name).
+		Scan(&r.Name, &r.IPAddress, &r.SSHHostKey, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -119,7 +135,7 @@ func GetVM(conn *sql.DB, name string) (*VMRow, error) {
 }
 
 func ListVMs(conn *sql.DB) ([]VMRow, error) {
-	rows, err := conn.Query(`SELECT name, ip_address, created_at, updated_at FROM vms ORDER BY name`)
+	rows, err := conn.Query(`SELECT name, ip_address, ssh_host_key, created_at, updated_at FROM vms ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +143,7 @@ func ListVMs(conn *sql.DB) ([]VMRow, error) {
 	var out []VMRow
 	for rows.Next() {
 		var r VMRow
-		if err := rows.Scan(&r.Name, &r.IPAddress, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		if err := rows.Scan(&r.Name, &r.IPAddress, &r.SSHHostKey, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -190,7 +206,8 @@ func PutVM(conn *sql.DB, name, ipAddress string) (*VMRow, bool, error) {
 		row, err := GetVM(conn, name)
 		return row, true, err
 	}
-	_, err = conn.Exec(`UPDATE vms SET ip_address = ?, updated_at = ? WHERE name = ?`, ipAddress, now, name)
+	// Re-registration may point the name at a different guest, so forget its pinned host key.
+	_, err = conn.Exec(`UPDATE vms SET ip_address = ?, ssh_host_key = '', updated_at = ? WHERE name = ?`, ipAddress, now, name)
 	if err != nil {
 		return nil, false, err
 	}
@@ -205,6 +222,36 @@ func DeleteVM(conn *sql.DB, name string) (bool, error) {
 	}
 	n, _ := res.RowsAffected()
 	return n > 0, nil
+}
+
+// SetVMHostKey records a VM's SSH host key. It reports false when the VM is not registered.
+func SetVMHostKey(conn *sql.DB, name, hostKey string) (bool, error) {
+	res, err := conn.Exec(`UPDATE vms SET ssh_host_key = ?, updated_at = ? WHERE name = ?`, hostKey, NowISO(), name)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// GetGatewayHostKey returns the gateway's recorded SSH host key, or "" when none is recorded.
+func GetGatewayHostKey(conn *sql.DB) (string, error) {
+	var key string
+	err := conn.QueryRow(`SELECT host_key FROM gateway_ssh_host_key WHERE id = 1`).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return key, err
+}
+
+// SetGatewayHostKey records the gateway's SSH host key.
+func SetGatewayHostKey(conn *sql.DB, hostKey string) error {
+	_, err := conn.Exec(
+		`INSERT INTO gateway_ssh_host_key (id, host_key, updated_at) VALUES (1, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET host_key = excluded.host_key, updated_at = excluded.updated_at`,
+		hostKey, NowISO(),
+	)
+	return err
 }
 
 // --- Credentials ---

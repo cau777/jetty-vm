@@ -84,6 +84,7 @@ type Manager struct {
 	ListenPort  int
 	OpenClient  func() (Client, error)
 	SSHDir      string
+	sshMu       sync.Mutex // serializes jetty_config / jetty_known_hosts regeneration
 	repushMu    sync.Mutex
 	repushing   bool
 	onVMChanged func(kind, id string)
@@ -274,7 +275,8 @@ func (m *Manager) Status(ctx context.Context) GatewayStatus {
 	return res
 }
 
-// SetupGateway provisions LXD project/networks, creates/starts jetty-gw, installs jetty-gw-agent, and syncs ssh_config.
+// SetupGateway provisions LXD project/networks, creates/starts jetty-gw, installs jetty-gw-agent, pins its host
+// key, and syncs ssh_config.
 func (m *Manager) SetupGateway(ctx context.Context, sshKey string, progress func(step string)) error {
 	report := func(step string) {
 		if progress != nil {
@@ -369,6 +371,13 @@ func (m *Manager) SetupGateway(ctx context.Context, sshKey string, progress func
 		return err
 	}
 	report("ssh_config")
+	gwKey, err := readHostKey(ctx, client, GatewayName)
+	if err != nil {
+		return err
+	}
+	if err := db.SetGatewayHostKey(m.DB, gwKey); err != nil {
+		return err
+	}
 	return m.syncSSHConfig(ctx)
 }
 
@@ -715,6 +724,14 @@ func (m *Manager) CreateVM(
 	if err := requireSuccess(ciRes, []string{"cloud-init", "status", "--wait"}, name); err != nil {
 		return VMSummary{}, err
 	}
+	hostKey, err := readHostKey(ctx, client, name)
+	if err != nil {
+		return VMSummary{}, err
+	}
+	if _, err := db.SetVMHostKey(m.DB, name, hostKey); err != nil {
+		return VMSummary{}, err
+	}
+	_ = m.syncSSHConfig(ctx)
 	report("ready")
 	inst, _ := m.instance(ctx, client, name)
 	status := "Running"
@@ -1012,13 +1029,137 @@ func (m *Manager) SSHConfig(ctx context.Context, names []string) (string, error)
 	return strings.Join(lines, "\n"), nil
 }
 
+// ResyncSSHConfig regenerates ~/.ssh/jetty_config and ~/.ssh/jetty_known_hosts when Jetty already manages
+// them, picking up host keys for guests created before Jetty pinned keys. It never creates them first.
+func (m *Manager) ResyncSSHConfig(ctx context.Context) error {
+	sshDir, err := m.sshDir()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(sshDir, sshconfig.ConfigFile)); err != nil {
+		return nil
+	}
+	return m.syncSSHConfig(ctx)
+}
+
+func (m *Manager) sshDir() (string, error) {
+	if m.SSHDir != "" {
+		return m.SSHDir, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".ssh"), nil
+}
+
 func (m *Manager) syncSSHConfig(ctx context.Context) error {
+	m.sshMu.Lock()
+	defer m.sshMu.Unlock()
+	m.backfillHostKeys(ctx)
 	cfg, err := m.SSHConfig(ctx, nil)
 	if err != nil {
 		return err
 	}
-	_, err = sshconfig.WriteJettyConfig(cfg, m.SSHDir)
+	known, err := m.knownHosts()
+	if err != nil {
+		return err
+	}
+	_, err = sshconfig.WriteJettyConfig(cfg, known, m.SSHDir)
 	return err
+}
+
+// knownHosts lists the pinned keys under every name ssh may look them up by: the jetty_config alias
+// (HostKeyAlias for VMs, Host for the gateway) and the address Orca dials directly or via -J.
+func (m *Manager) knownHosts() ([]sshconfig.KnownHost, error) {
+	var out []sshconfig.KnownHost
+	gwKey, err := db.GetGatewayHostKey(m.DB)
+	if err != nil {
+		return nil, err
+	}
+	if gwKey != "" {
+		out = append(out, sshconfig.KnownHost{Names: []string{GatewayName, GatewayUpIP}, Key: gwKey})
+	}
+	rows, err := db.ListVMs(m.DB)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		if r.SSHHostKey == "" || net.ParseIP(r.IPAddress).To4() == nil {
+			continue
+		}
+		out = append(out, sshconfig.KnownHost{Names: []string{r.Name, r.IPAddress}, Key: r.SSHHostKey})
+	}
+	return out, nil
+}
+
+// backfillHostKeys reads and records host keys for running guests that have none recorded. Failures are
+// skipped: the guest simply stays out of jetty_known_hosts until a later sync succeeds.
+func (m *Manager) backfillHostKeys(ctx context.Context) {
+	gwKey, gwErr := db.GetGatewayHostKey(m.DB)
+	rows, rowsErr := db.ListVMs(m.DB)
+	var missing []string
+	if gwErr == nil && gwKey == "" {
+		missing = append(missing, GatewayName)
+	}
+	if rowsErr == nil {
+		for _, r := range rows {
+			if r.SSHHostKey == "" {
+				missing = append(missing, r.Name)
+			}
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	client, err := m.OpenClient()
+	if err != nil {
+		return
+	}
+	for _, name := range missing {
+		inst, err := m.instance(ctx, client, name)
+		if err != nil || inst == nil {
+			continue
+		}
+		if st, _ := inst["status"].(string); st != "Running" {
+			continue
+		}
+		key, err := readHostKey(ctx, client, name)
+		if err != nil {
+			continue
+		}
+		if name == GatewayName {
+			_ = db.SetGatewayHostKey(m.DB, key)
+		} else {
+			_, _ = db.SetVMHostKey(m.DB, name, key)
+		}
+	}
+}
+
+// readHostKey reads an instance's ed25519 SSH host key over LXD exec, the trusted management path.
+func readHostKey(ctx context.Context, client Client, instance string) (string, error) {
+	cmd := []string{"cat", "/etc/ssh/ssh_host_ed25519_key.pub"}
+	res, err := client.Execute(ctx, instance, cmd, ExecOpts{})
+	if err != nil {
+		return "", jerr.ServiceUnavailable(err.Error())
+	}
+	if err := requireSuccess(res, cmd, instance); err != nil {
+		return "", err
+	}
+	return parseHostKey(res.Stdout)
+}
+
+// parseHostKey reduces a .pub host key to "<type> <base64>", dropping the comment.
+func parseHostKey(raw []byte) (string, error) {
+	fields := strings.Fields(string(raw))
+	if len(fields) < 2 {
+		return "", jerr.ServiceUnavailable("invalid SSH host key returned by VM")
+	}
+	key, err := validation.ValidateSSHKey(fields[0] + " " + fields[1])
+	if err != nil {
+		return "", jerr.ServiceUnavailable("invalid SSH host key returned by VM")
+	}
+	return key, nil
 }
 
 // PreparePortForward authorizes Jetty's forwarding key and returns (gateway SSH port, host ed25519 key).
@@ -1058,11 +1199,10 @@ func (m *Manager) PreparePortForward(ctx context.Context, name, publicKey string
 	if err := requireSuccess(res, []string{"authorize Jetty port forwarding key"}, name); err != nil {
 		return 0, "", err
 	}
-	fields := strings.Fields(string(res.Stdout))
-	if len(fields) < 2 {
-		return 0, "", jerr.ServiceUnavailable("invalid SSH host key returned by VM")
+	hostKey, err := parseHostKey(res.Stdout)
+	if err != nil {
+		return 0, "", err
 	}
-	hostKey := fields[0] + " " + fields[1]
 	ip := net.ParseIP(row.IPAddress).To4()
 	if ip == nil {
 		return 0, "", jerr.ServiceUnavailable("invalid VM IP address")

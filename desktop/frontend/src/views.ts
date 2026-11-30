@@ -14,7 +14,7 @@ const pretty = (value: string) => value.replaceAll("_", " ");
 const json = (value: unknown) => esc(JSON.stringify(value, null, 2));
 
 function logRow(item: ConnectionLog, selected: boolean) {
-  const tone = item.intercepted ? "intercept" : item.outcome.startsWith("block_") ? "block"
+  const tone = item.outcome.startsWith("block_") ? "block" : item.intercepted ? "intercept"
     : item.outcome.startsWith("allow_") ? "allow" : "";
   const outcome = { intercept: "Intercepted", block: "Blocked", allow: "Allowed", "": pretty(item.outcome) || "Unknown" }[tone];
   const subtitle = `${item.vm_name} · ${item.destination_port} · ${item.started_at.replace("T", " ").slice(0, 19)}`;
