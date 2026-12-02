@@ -185,6 +185,28 @@ async def test_request_synthesize_and_fail_closed_502_and_size_limit():
     assert flow3.response.status_code == 413
 
 
+@pytest.mark.parametrize(
+    ("content_type", "expected_stream"),
+    [
+        ("application/x-git-upload-pack-result", True),
+        ("Application/X-Git-Upload-Pack-Result; charset=binary", True),
+        ("application/x-git-upload-pack-advertisement", False),
+        ("application/json", False),
+        (None, False),
+    ],
+)
+def test_responseheaders_streams_git_packfiles(content_type, expected_stream):
+    addon = JettyGatewayAddon(stub=MagicMock(), token="tok", skip_bootstrap=True)
+    flow = _make_flow(_make_client(), method="POST", url="https://github.com/a/b.git/git-upload-pack")
+    headers = {"Content-Type": content_type} if content_type is not None else {}
+    flow.response = http.Response.make(200, headers=headers)
+
+    addon.responseheaders(flow)
+
+    assert flow.response.stream is expected_stream
+    assert flow.request.stream is False
+
+
 async def test_report_queues_response_and_close_events():
     stub = MagicMock()
     reported: list[jetty_pb2.GatewayEvent] = []

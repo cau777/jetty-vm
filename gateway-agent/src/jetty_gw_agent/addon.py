@@ -358,6 +358,12 @@ class JettyGatewayAddon:
         )
         flow.metadata["jetty_reported"] = True
 
+    def responseheaders(self, flow: http.HTTPFlow) -> None:
+        content_type = flow.response.headers.get("Content-Type", "")
+        media_type = content_type.partition(";")[0].strip().lower()
+        if media_type == "application/x-git-upload-pack-result":
+            flow.response.stream = True
+
     def response(self, flow: http.HTTPFlow) -> None:
         if flow.metadata.get("jetty_reported"):
             return
