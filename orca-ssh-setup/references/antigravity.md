@@ -76,13 +76,17 @@ for `oauth2.googleapis.com` and has no real token to refresh.
 Consumer mode needs a native session before sending service requests. Create
 this **dummy** file in the guest only if it has no existing real session;
 if a real login is present, establish how to remove it before replacing it.
+For an existing Jetty dummy session, add the missing fields shown below.
+With unified login in agy 1.6.3, set `unified` at the top level and include
+`token.refresh_token` for ACP silent sign-in. Without that placeholder,
+`agy -p` can work while `agy acp` returns `Authentication required`.
 The long expiry prevents the guest from trying to refresh a dummy token.
 
 ```bash
 "$JETTY" vm exec <vm-name> -- bash -lc 'umask 077
 mkdir -p ~/.gemini/antigravity-cli
 cat > ~/.gemini/antigravity-cli/antigravity-oauth-token <<"JSON"
-{"token":{"access_token":"placeholder","token_type":"Bearer","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer","id_token_email":"placeholder@example.invalid"}
+{"token":{"access_token":"placeholder","token_type":"Bearer","refresh_token":"placeholder","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer","unified":true,"id_token_email":"placeholder@example.invalid"}
 JSON
 '
 ```
@@ -103,6 +107,11 @@ not exercise the inference endpoint:
 "$JETTY" vm exec <vm-name> -- bash -lc \
   'cd /tmp && AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 ~/.local/bin/agy -p "Reply with exactly ANTIGRAVITY_OK. Do not read files or run tools." --print-timeout 60s'
 ```
+
+For ACP clients such as Zed, start a fresh agent session and send a short
+prompt. Verify that `session/new` succeeds without interactive sign-in and
+that the agent replies. If authentication fails, check the agent process
+inherits `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and verify both fields above.
 
 Check the proxy's request records for the selected VM: relevant requests
 must match its Antigravity Rules and return successful upstream responses.
