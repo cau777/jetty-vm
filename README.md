@@ -45,7 +45,7 @@ chmod +x "$HOME/Downloads/jetty"
 
 Setup installs `~/.local/bin/jetty`, starts `jetty-daemon.service`, and installs the agent skill when `npx` is available. It uses `pkexec` to install and initialize snap LXD and add your account to the `lxd` group. LXD group access is equivalent to root access on the host. Sign out and back in after setup; reboot if the daemon still cannot access LXD afterward.
 
-Use `jetty-desktop` (the Wails desktop app) or the `jetty` CLI (`jetty status`, `jetty gateway setup`, `jetty vm create`, `jetty rule put`, `jetty credential put`, `jetty log list`) to manage the gateway and agent VMs. `jetty update` installs the latest release after verifying its published SHA-256 checksum.
+Use `jetty-desktop` (the Wails desktop app) or the `jetty` CLI (`jetty status`, `jetty gateway setup`, `jetty vm create`, `jetty rule put`, `jetty credential put`, `jetty log list`) to manage the gateway and agent VMs. `jetty update` verifies the published SHA-256 checksums, updates the CLI, the desktop app if installed, and existing agent skill copies, then restarts the daemon.
 
 VMs are the default. Choose **LXD container** in the creation form or run
 `jetty vm create my-container --type container` for an unprivileged container

@@ -3,10 +3,7 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,9 +11,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +25,7 @@ import (
 	"github.com/cau777/jetty-vm/gen/go/jetty/v1/jettyv1connect"
 	"github.com/cau777/jetty-vm/internal/config"
 	"github.com/cau777/jetty-vm/internal/db"
+	"github.com/cau777/jetty-vm/internal/handoff"
 	"github.com/cau777/jetty-vm/internal/server"
 	"github.com/cau777/jetty-vm/internal/validation"
 )
@@ -115,6 +110,12 @@ func run(rawArgs []string) int {
 	case "setup":
 		if err := runSetupCmd(); err != nil {
 			fmt.Fprintf(os.Stderr, "Jetty setup failed: %v\n", err)
+			return 1
+		}
+		return 0
+	case "refresh-installed-skill":
+		if err := handoff.RefreshInstalledSkill(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
 		return 0
@@ -737,104 +738,6 @@ func cmdSSHConfig(ctx context.Context, client jettyv1connect.JettyClient, args [
 		return printProtoJSON(resp.Msg)
 	}
 	fmt.Print(resp.Msg.GetConfig())
-	return nil
-}
-
-func runUpdateCmd() error {
-	if runtime.GOARCH != "amd64" || runtime.GOOS != "linux" {
-		return fmt.Errorf("published Jetty releases currently support linux/amd64 only")
-	}
-	repo := os.Getenv("JETTY_REPOSITORY")
-	if repo == "" {
-		repo = "cau777/jetty-vm"
-	}
-	httpClient := &http.Client{Timeout: 60 * time.Second}
-	req, _ := http.NewRequest(http.MethodGet, "https://api.github.com/repos/"+repo+"/releases/latest", nil)
-	req.Header.Set("User-Agent", "Jetty-Updater")
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("release lookup returned %s", resp.Status)
-	}
-	var release struct {
-		TagName string `json:"tag_name"`
-		Assets  []struct {
-			Name               string `json:"name"`
-			BrowserDownloadURL string `json:"browser_download_url"`
-		} `json:"assets"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
-		return err
-	}
-	if release.TagName == installedVersion() {
-		fmt.Printf("Jetty %s is already current.\n", release.TagName)
-		return nil
-	}
-	const assetName = "jetty-linux-amd64"
-	const sumName = assetName + ".sha256"
-	var binURL, sumURL string
-	for _, a := range release.Assets {
-		if a.Name == assetName {
-			binURL = a.BrowserDownloadURL
-		} else if a.Name == sumName {
-			sumURL = a.BrowserDownloadURL
-		}
-	}
-	if binURL == "" || sumURL == "" {
-		return fmt.Errorf("release %s does not contain %s and %s", release.TagName, assetName, sumName)
-	}
-	sumResp, err := httpClient.Get(sumURL)
-	if err != nil {
-		return err
-	}
-	sumBytes, err := io.ReadAll(sumResp.Body)
-	sumResp.Body.Close()
-	if err != nil {
-		return err
-	}
-	expected := strings.Fields(string(sumBytes))
-	if len(expected) == 0 {
-		return fmt.Errorf("empty checksum file")
-	}
-
-	home, _ := os.UserHomeDir()
-	target := filepath.Join(home, ".local", "bin", "jetty")
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".jetty-update-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-
-	binResp, err := httpClient.Get(binURL)
-	if err != nil {
-		tmp.Close()
-		return err
-	}
-	h := sha256.New()
-	_, err = io.Copy(io.MultiWriter(tmp, h), binResp.Body)
-	binResp.Body.Close()
-	tmp.Close()
-	if err != nil {
-		return err
-	}
-	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expected[0]) {
-		return fmt.Errorf("checksum verification failed")
-	}
-	if err := os.Chmod(tmpPath, 0o755); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return err
-	}
-	_ = exec.Command("systemctl", "--user", "restart", "jetty-daemon.service").Run()
-	fmt.Printf("Updated Jetty to %s.\n", release.TagName)
 	return nil
 }
 

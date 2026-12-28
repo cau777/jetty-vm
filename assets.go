@@ -20,6 +20,5 @@ import "embed"
 //go:embed gateway-agent/src/jetty_gw_agent/proto/jetty/v1/__init__.py
 //go:embed gateway-agent/src/jetty_gw_agent/proto/jetty/v1/jetty_pb2.py
 //go:embed gateway-agent/src/jetty_gw_agent/proto/jetty/v1/jetty_pb2_grpc.py
-//go:embed orca-ssh-setup/SKILL.md
-//go:embed orca-ssh-setup/references/antigravity.md
+//go:embed orca-ssh-setup
 var Assets embed.FS

@@ -132,20 +132,55 @@ func MaterializeSkill() (string, error) {
 		return "", err
 	}
 	target := filepath.Join(home, ".local", "share", "jetty", SkillName)
-	for _, rel := range []string{"SKILL.md", "references/antigravity.md"} {
-		data, err := fs.ReadFile(jettyvm.Assets, SkillName+"/"+rel)
-		if err != nil {
-			return "", err
-		}
-		dst := filepath.Join(target, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return "", err
-		}
-		if err := os.WriteFile(dst, data, 0o644); err != nil {
-			return "", err
+	return target, writeSkill(target)
+}
+
+// RefreshInstalledSkill updates the shared skill and any installed agent copies.
+func RefreshInstalledSkill() error {
+	if _, err := MaterializeSkill(); err != nil {
+		return err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]bool)
+	for _, agent := range Agents {
+		for _, dir := range agent.SkillDirs {
+			if seen[dir] {
+				continue
+			}
+			seen[dir] = true
+			target := filepath.Join(home, filepath.FromSlash(dir), SkillName)
+			if _, err := os.Stat(filepath.Join(target, "SKILL.md")); os.IsNotExist(err) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			if err := writeSkill(target); err != nil {
+				return fmt.Errorf("update skill in %s: %w", target, err)
+			}
 		}
 	}
-	return target, nil
+	return nil
+}
+
+func writeSkill(target string) error {
+	return fs.WalkDir(jettyvm.Assets, SkillName, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel := strings.TrimPrefix(path, SkillName)
+		dst := filepath.Join(target, filepath.FromSlash(rel))
+		if entry.IsDir() {
+			return os.MkdirAll(dst, 0o755)
+		}
+		data, err := jettyvm.Assets.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(dst, data, 0o644)
+	})
 }
 
 func skillCurrent(agent Agent, skillDir string) bool {
